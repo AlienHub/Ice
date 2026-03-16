@@ -49,6 +49,13 @@ final class MenuBarOverlayPanel: NSPanel {
         func cancelTask(for flag: UpdateFlag) {
             tasks.removeValue(forKey: flag)?.cancel()
         }
+
+        deinit {
+            for task in tasks.values {
+                task.cancel()
+            }
+            tasks.removeAll()
+        }
     }
 
     /// A Boolean value that indicates whether the panel needs to be shown.
@@ -118,10 +125,10 @@ final class MenuBarOverlayPanel: NSPanel {
                 guard let self else {
                     return
                 }
-                updateTaskContext.setTask(for: .desktopWallpaper, timeout: .seconds(5)) {
+                updateTaskContext.setTask(for: .desktopWallpaper, timeout: .seconds(5)) { [weak self] in
                     while true {
                         try Task.checkCancellation()
-                        self.insertUpdateFlag(.desktopWallpaper)
+                        self?.insertUpdateFlag(.desktopWallpaper)
                         try await Task.sleep(for: .seconds(1))
                     }
                 }
@@ -146,13 +153,13 @@ final class MenuBarOverlayPanel: NSPanel {
                 return
             }
             let displayID = owningScreen.displayID
-            updateTaskContext.setTask(for: .applicationMenuFrame, timeout: .seconds(10)) {
+            updateTaskContext.setTask(for: .applicationMenuFrame, timeout: .seconds(10)) { [weak self] in
                 var hasDoneInitialUpdate = false
                 while true {
                     try Task.checkCancellation()
                     guard
                         let latestFrame = appState.menuBarManager.getApplicationMenuFrame(for: displayID),
-                        latestFrame != self.applicationMenuFrame
+                        latestFrame != self?.applicationMenuFrame
                     else {
                         if hasDoneInitialUpdate {
                             try await Task.sleep(for: .seconds(1))
@@ -161,14 +168,14 @@ final class MenuBarOverlayPanel: NSPanel {
                         }
                         continue
                     }
-                    self.insertUpdateFlag(.applicationMenuFrame)
+                    self?.insertUpdateFlag(.applicationMenuFrame)
                     hasDoneInitialUpdate = true
                 }
             }
-            Task {
+            Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(100))
-                if self.owningScreen != NSScreen.main {
-                    self.updateTaskContext.cancelTask(for: .applicationMenuFrame)
+                if self?.owningScreen != NSScreen.main {
+                    self?.updateTaskContext.cancelTask(for: .applicationMenuFrame)
                 }
             }
         }
@@ -223,9 +230,9 @@ final class MenuBarOverlayPanel: NSPanel {
                 guard let self, !flags.isEmpty else {
                     return
                 }
-                Task {
+                Task { [weak self] in
                     // Must be run async, or this will not remove the flags.
-                    self.updateFlags.removeAll()
+                    self?.updateFlags.removeAll()
                 }
                 let windows = WindowInfo.getOnScreenWindows()
                 guard let owningDisplay = self.validate(for: .updates, with: windows) else {
@@ -241,6 +248,31 @@ final class MenuBarOverlayPanel: NSPanel {
                     self?.alphaValue = isHidden ? 0 : 1
                 }
                 .store(in: &c)
+
+            // Hide overlay on non-main screens when any screen is fullscreen and using
+            // full or split shape, to prevent rendering issues from accessibility API
+            // returning incorrect application menu frames.
+            Publishers.CombineLatest(
+                appState.$isActiveSpaceFullscreen,
+                appState.appearanceManager.$configuration
+            )
+            .sink { [weak self] isFullscreen, configuration in
+                guard let self else {
+                    return
+                }
+                let shapeKind = configuration.shapeKind
+                if
+                    isFullscreen,
+                    (shapeKind == .full || shapeKind == .split),
+                    let mainScreen = NSScreen.main,
+                    self.owningScreen != mainScreen
+                {
+                    self.alphaValue = 0
+                } else if !appState.menuBarManager.isMenuBarHiddenBySystem {
+                    self.alphaValue = 1
+                }
+            }
+            .store(in: &c)
         }
 
         cancellables = c
@@ -266,13 +298,26 @@ final class MenuBarOverlayPanel: NSPanel {
             Logger.overlayPanel.debug("Menu bar is hidden by system. \(actionMessage)")
             return nil
         }
-        guard !appState.isActiveSpaceFullscreen else {
-            Logger.overlayPanel.debug("Active space is fullscreen. \(actionMessage)")
-            return nil
-        }
         let owningDisplay = owningScreen.displayID
+        // Check if the menu bar window for this specific display is valid.
+        // This will naturally filter out displays with fullscreen apps, as their
+        // menu bar windows are not accessible in fullscreen mode.
         guard appState.menuBarManager.hasValidMenuBar(in: windows, for: owningDisplay) else {
             Logger.overlayPanel.debug("No valid menu bar found. \(actionMessage)")
+            return nil
+        }
+        // If a different screen is fullscreen and we're on a non-main screen with a shape
+        // that relies on application menu frame (full or split), prevent overlay updates
+        // to avoid rendering issues caused by the accessibility API returning incorrect
+        // application menu frames for inactive displays.
+        let shapeKind = appState.appearanceManager.configuration.shapeKind
+        if
+            appState.isActiveSpaceFullscreen,
+            (shapeKind == .full || shapeKind == .split),
+            let mainScreen = NSScreen.main,
+            owningScreen != mainScreen
+        {
+            Logger.overlayPanel.debug("Another screen is fullscreen with shape overlay. \(actionMessage)")
             return nil
         }
         return owningDisplay
@@ -552,68 +597,141 @@ private final class MenuBarOverlayPanelContentView: NSView {
                 rect.size.width -= appearanceManager.menuBarInsetAmount
             }
         }
-        let leadingPathBounds: CGRect = {
-            guard
-                var maxX = overlayPanel?.applicationMenuFrame?.width,
-                maxX > 0
-            else {
-                return .zero
+
+        let items = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: false)
+
+        let centerGapInfo: (leftMaxX: CGFloat, rightMinX: CGFloat)? = {
+            guard items.count > 1 else {
+                return nil
             }
-            if shouldInset {
-                maxX += 10
-                if info.leading.leadingEndCap == .square {
-                    maxX += appearanceManager.menuBarInsetAmount
+
+            var bestGap: (leftMaxX: CGFloat, rightMinX: CGFloat, width: CGFloat)?
+
+            for index in 1..<items.count {
+                let previousItem = items[index - 1]
+                let currentItem = items[index]
+                let gapWidth = currentItem.frame.minX - previousItem.frame.maxX
+
+                if gapWidth > 24 {
+                    if let bestGap, gapWidth <= bestGap.width {
+                        continue
+                    }
+                    bestGap = (previousItem.frame.maxX, currentItem.frame.minX, gapWidth)
                 }
-            } else {
-                maxX += 20
             }
-            return CGRect(x: rect.minX, y: rect.minY, width: maxX, height: rect.height)
-        }()
-        let trailingPathBounds: CGRect = {
-            let items = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: false)
-            guard !items.isEmpty else {
-                return .zero
+
+            guard let bestGap else {
+                return nil
             }
-            let totalWidth = items.reduce(into: 0) { width, item in
-                width += item.frame.width
-            }
-            var position = rect.maxX - totalWidth
-            if shouldInset {
-                position += 4
-                if info.trailing.trailingEndCap == .square {
-                    position -= appearanceManager.menuBarInsetAmount
-                }
-            } else {
-                position -= 7
-            }
-            return CGRect(x: position, y: rect.minY, width: rect.maxX - position, height: rect.height)
+
+            return (
+                leftMaxX: bestGap.leftMaxX - screen.frame.minX,
+                rightMinX: bestGap.rightMinX - screen.frame.minX
+            )
         }()
 
-        if leadingPathBounds == .zero || trailingPathBounds == .zero || leadingPathBounds.intersects(trailingPathBounds) {
-            return shapePath(
-                in: rect,
-                leadingEndCap: info.leading.leadingEndCap,
-                trailingEndCap: info.trailing.trailingEndCap,
-                screen: screen
-            )
-        } else {
-            let leadingPath = shapePath(
-                in: leadingPathBounds,
-                leadingEndCap: info.leading.leadingEndCap,
-                trailingEndCap: info.leading.trailingEndCap,
-                screen: screen
-            )
-            let trailingPath = shapePath(
-                in: trailingPathBounds,
-                leadingEndCap: info.trailing.leadingEndCap,
-                trailingEndCap: info.trailing.trailingEndCap,
-                screen: screen
-            )
-            let path = NSBezierPath()
-            path.append(leadingPath)
-            path.append(trailingPath)
-            return path
+        let notchGapWidth: CGFloat? = {
+            guard let frameOfNotch = screen.frameOfNotch else {
+                return nil
+            }
+            return max(0, min(rect.width, frameOfNotch.width))
+        }()
+
+        let targetGap: CGFloat = {
+            if let notchGapWidth, notchGapWidth > 0 {
+                return notchGapWidth
+            }
+            return max(24, min(80, rect.width * 0.08))
+        }()
+
+        var leadingWidth: CGFloat = {
+            if
+                let applicationMenuFrame = overlayPanel?.applicationMenuFrame,
+                applicationMenuFrame.width > 0
+            {
+                let axMaxX = applicationMenuFrame.maxX - screen.frame.minX
+                if axMaxX > 1, axMaxX < rect.width - 1 {
+                    return axMaxX
+                }
+            }
+            if let centerGapInfo {
+                return centerGapInfo.leftMaxX
+            }
+            return rect.width * 0.45
+        }()
+
+        var trailingX: CGFloat = {
+            if let centerGapInfo {
+                return rect.minX + centerGapInfo.rightMinX
+            }
+
+            let totalItemsWidth = items.reduce(into: 0) { width, item in
+                width += item.frame.width
+            }
+            if totalItemsWidth > 0, totalItemsWidth < rect.width {
+                return rect.maxX - totalItemsWidth
+            }
+
+            return rect.minX + rect.width * 0.55
+        }()
+
+        leadingWidth = min(max(leadingWidth, 1), rect.width - 2)
+        trailingX = min(max(trailingX, rect.minX + 1), rect.maxX - 1)
+
+        let minimumGap: CGFloat = max(8, targetGap)
+        let currentGap = trailingX - (rect.minX + leadingWidth)
+
+        if currentGap < minimumGap {
+            var splitCenterX = (trailingX + rect.minX + leadingWidth) / 2
+
+            if let centerGapInfo {
+                splitCenterX = rect.minX + (centerGapInfo.leftMaxX + centerGapInfo.rightMinX) / 2
+            } else if let frameOfNotch = screen.frameOfNotch {
+                splitCenterX = rect.minX + (frameOfNotch.midX - screen.frame.minX)
+            }
+
+            leadingWidth = (splitCenterX - minimumGap / 2) - rect.minX
+            trailingX = splitCenterX + minimumGap / 2
+
+            if leadingWidth <= 1 || trailingX >= rect.maxX - 1 {
+                let fallbackCenterX = rect.midX
+                leadingWidth = (fallbackCenterX - minimumGap / 2) - rect.minX
+                trailingX = fallbackCenterX + minimumGap / 2
+            }
         }
+
+        leadingWidth = min(max(leadingWidth, 1), rect.width - 2)
+        trailingX = min(max(trailingX, rect.minX + 1), rect.maxX - 1)
+
+        let leadingPathBounds = CGRect(
+            x: rect.minX,
+            y: rect.minY,
+            width: max(1, leadingWidth),
+            height: rect.height
+        )
+        let trailingPathBounds = CGRect(
+            x: trailingX,
+            y: rect.minY,
+            width: max(1, rect.maxX - trailingX),
+            height: rect.height
+        )
+
+        let leadingPath = shapePath(
+            in: leadingPathBounds,
+            leadingEndCap: info.leading.leadingEndCap,
+            trailingEndCap: info.leading.trailingEndCap,
+            screen: screen
+        )
+        let trailingPath = shapePath(
+            in: trailingPathBounds,
+            leadingEndCap: info.trailing.leadingEndCap,
+            trailingEndCap: info.trailing.trailingEndCap,
+            screen: screen
+        )
+        let path = NSBezierPath()
+        path.append(leadingPath)
+        path.append(trailingPath)
+        return path
     }
 
     /// Returns the bounds that the view's drawn content can occupy.

@@ -292,33 +292,44 @@ final class MenuBarManager: ObservableObject {
     func getApplicationMenuFrame(for displayID: CGDirectDisplayID) -> CGRect? {
         let displayBounds = CGDisplayBounds(displayID)
 
+        // AX coordinate behavior can vary by display/space state. Query a few likely
+        // points inside the menu bar and accept the first one that resolves to AXMenuBar.
+        var queryPoints = [CGPoint(
+            x: displayBounds.minX + 10,
+            y: displayBounds.maxY - 5
+        ), CGPoint(
+            x: displayBounds.minX + 10,
+            y: displayBounds.minY + 5
+        )]
+
+        if let menuBarWindow = WindowInfo.getMenuBarWindow(for: displayID) {
+            queryPoints.append(CGPoint(x: menuBarWindow.frame.minX + 10, y: menuBarWindow.frame.midY))
+        }
+
+        var menuBar: UIElement?
+        for point in queryPoints {
+            guard let element = try? systemWideElement.elementAtPosition(Float(point.x), Float(point.y)) else {
+                continue
+            }
+            if (try? element.role()) == .menuBar {
+                menuBar = element
+                break
+            }
+        }
+
         guard
-            let menuBar = try? systemWideElement.elementAtPosition(Float(displayBounds.origin.x), Float(displayBounds.origin.y)),
-            let role = try? menuBar.role(),
-            role == .menuBar,
-            let items: [UIElement] = try? menuBar.arrayAttribute(.children)?.filter({ (try? $0.attribute(.enabled)) == true })
+            let menuBar,
+            let children: [UIElement] = try? menuBar.arrayAttribute(.children)
         else {
             return nil
         }
+
+        let items = children.filter { (try? $0.attribute(.enabled)) == true }
 
         let itemFrames = items.lazy.compactMap { try? $0.attribute(.frame) as CGRect? }
         let applicationMenuFrame = itemFrames.reduce(.null, CGRectUnion)
 
         if applicationMenuFrame.width <= 0 {
-            return nil
-        }
-
-        // The Accessibility API returns the menu bar for the active screen, regardless of the
-        // display origin used. This workaround prevents an incorrect frame from being returned
-        // for inactive displays in multi-display setups where one display has a notch.
-        if
-            let mainScreen = NSScreen.main,
-            let thisScreen = NSScreen.screens.first(where: { $0.displayID == displayID }),
-            thisScreen != mainScreen,
-            let notchedScreen = NSScreen.screens.first(where: { $0.hasNotch }),
-            let leftArea = notchedScreen.auxiliaryTopLeftArea,
-            applicationMenuFrame.width >= leftArea.maxX
-        {
             return nil
         }
 

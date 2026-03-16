@@ -444,9 +444,7 @@ extension NSScreen {
 
     /// The display identifier of the screen.
     var displayID: CGDirectDisplayID {
-        // Value and type are guaranteed here, so force casting is okay.
-        // swiftlint:disable:next force_cast
-        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID
+        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
     }
 
     /// A Boolean value that indicates whether the screen has a notch.
@@ -472,8 +470,11 @@ extension NSScreen {
 
     /// Returns the height of the menu bar on this screen.
     func getMenuBarHeight() -> CGFloat? {
-        let menuBarWindow = WindowInfo.getMenuBarWindow(for: displayID)
-        return menuBarWindow?.frame.height
+        // Using "WindowInfo" to find the menu bar window can be unreliable
+        // when a fullscreen app is active on another screen.
+        // Calculating the height from the visible frame is more robust.
+        let height = frame.maxY - visibleFrame.maxY
+        return height > 0 ? height : nil
     }
 }
 
